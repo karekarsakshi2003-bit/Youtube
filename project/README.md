@@ -58,3 +58,8 @@ Then open **http://localhost:5000** in your browser.
 - Only use this tool on videos you have the right to download and split
   (your own content, Creative Commons videos, or content whose license
   permits it). Respect YouTube's Terms of Service and copyright law.
+
+
+& .\venv\bin\Activate.ps1      
+$env:Path += ";C:\Users\Sakshi\Downloads\Tools\Tools\ffmpeg-8.1.2-essentials_build\bin"
+python project\app.py

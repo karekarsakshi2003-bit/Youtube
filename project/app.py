@@ -3,6 +3,7 @@ YouTube Video Splitter - Flask Backend
 ========================================
 Downloads a YouTube video with yt-dlp and splits it into fixed-length
 clips using FFmpeg (stream copy, no re-encode when possible).
+Also supports splitting a locally uploaded video file directly.
 
 Run:
     python app.py
@@ -33,7 +34,11 @@ CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED_QUALITIES = {"best", "1080", "720", "480"}
 MAX_DURATION_SECONDS = 4 * 60 * 60  # 4 hour safety cap
 
+ALLOWED_UPLOAD_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+MAX_UPLOAD_SIZE_MB = 2048  # 2 GB cap, adjust as needed
+
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
 # In-memory job store: job_id -> dict(status, percent, message, clips, error)
 JOBS = {}
@@ -97,7 +102,7 @@ def seconds_to_hhmmss(sec: float) -> str:
 # --------------------------------------------------------------------------
 # Core processing (runs in a background thread)
 # --------------------------------------------------------------------------
-def process_job(job_id, url, quality, clip_length, naming_mode):
+def process_job(job_id, url, quality, clip_length, naming_mode, uploaded_file_path=None):
     job_dir_temp = TEMP_DIR / job_id
     job_dir_clips = CLIPS_DIR / job_id
     job_dir_temp.mkdir(parents=True, exist_ok=True)
@@ -109,59 +114,69 @@ def process_job(job_id, url, quality, clip_length, naming_mode):
                 "FFmpeg is not installed or not on PATH. Install FFmpeg and retry."
             )
 
-        # ---- 1. Download -------------------------------------------------
-        job_update(job_id, status="downloading", percent=5, message="Downloading video...")
+        if uploaded_file_path:
+            # ---- 1. Use uploaded file directly (no download needed) --------
+            job_update(job_id, status="preparing", percent=20, message="Using uploaded video...")
+            source_path = Path(uploaded_file_path)
+            if not source_path.exists():
+                raise RuntimeError("Uploaded file not found on disk.")
+            title = sanitize_filename(source_path.stem)
+            info_title = source_path.stem
+        else:
+            # ---- 1. Download -------------------------------------------------
+            job_update(job_id, status="downloading", percent=5, message="Downloading video...")
 
-        quality_map = {
-            "best": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "1080": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]",
-            "720": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]",
-            "480": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]",
-        }
-        fmt = quality_map.get(quality, quality_map["best"])
+            quality_map = {
+                "best": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "1080": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]",
+                "720": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]",
+                "480": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]",
+            }
+            fmt = quality_map.get(quality, quality_map["best"])
 
-        output_template = str(job_dir_temp / "source.%(ext)s")
-        cmd = [
-            "python",
-            "-m", "yt_dlp",
-            "-f", fmt,
-            "--merge-output-format", "mp4",
-            "--no-playlist",
-            "-o", output_template,
-            "--print-json",
-            "--no-warnings",
-            url,
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            err = result.stderr.lower()
-            if "private video" in err:
-                raise RuntimeError("This video is private and cannot be downloaded.")
-            if "sign in to confirm your age" in err or "age" in err and "restrict" in err:
-                raise RuntimeError("This video is age-restricted and cannot be downloaded.")
-            if "video unavailable" in err:
-                raise RuntimeError("This video is unavailable.")
-            raise RuntimeError(
-                "Download failed. If this video requires login or age verification, "
-                "make sure you are logged into YouTube in Chrome.\n\n"
-                + result.stderr.strip()[-500:]
-            )
+            output_template = str(job_dir_temp / "source.%(ext)s")
+            cmd = [
+                "python",
+                "-m", "yt_dlp",
+                "-f", fmt,
+                "--merge-output-format", "mp4",
+                "--no-playlist",
+                "-o", output_template,
+                "--print-json",
+                "--no-warnings",
+                url,
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                err = result.stderr.lower()
+                if "private video" in err:
+                    raise RuntimeError("This video is private and cannot be downloaded.")
+                if "sign in to confirm your age" in err or "age" in err and "restrict" in err:
+                    raise RuntimeError("This video is age-restricted and cannot be downloaded.")
+                if "video unavailable" in err:
+                    raise RuntimeError("This video is unavailable.")
+                raise RuntimeError(
+                    "Download failed. If this video requires login or age verification, "
+                    "make sure you are logged into YouTube in Chrome.\n\n"
+                    + result.stderr.strip()[-500:]
+                )
 
-        # yt-dlp prints one JSON object per line (last one is the final merged file)
-        info = None
-        for line in result.stdout.strip().splitlines():
-            try:
-                info = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-        if info is None:
-            raise RuntimeError("Could not read video metadata after download.")
+            # yt-dlp prints one JSON object per line (last one is the final merged file)
+            info = None
+            for line in result.stdout.strip().splitlines():
+                try:
+                    info = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+            if info is None:
+                raise RuntimeError("Could not read video metadata after download.")
 
-        title = sanitize_filename(info.get("title", "video"))
-        source_files = list(job_dir_temp.glob("source.*"))
-        if not source_files:
-            raise RuntimeError("Downloaded file not found on disk.")
-        source_path = source_files[0]
+            title = sanitize_filename(info.get("title", "video"))
+            info_title = info.get("title", "video")
+            source_files = list(job_dir_temp.glob("source.*"))
+            if not source_files:
+                raise RuntimeError("Downloaded file not found on disk.")
+            source_path = source_files[0]
 
         job_update(job_id, percent=40, message="Analyzing video...")
 
@@ -223,7 +238,7 @@ def process_job(job_id, url, quality, clip_length, naming_mode):
             percent=100,
             message="Completed",
             clips=clips_info,
-            video_title=info.get("title", "video"),
+            video_title=info_title,
         )
 
     except Exception as exc:  # noqa: BLE001
@@ -299,6 +314,51 @@ def api_process():
 
     thread = threading.Thread(
         target=process_job, args=(job_id, url, quality, clip_length, naming_mode), daemon=True
+    )
+    thread.start()
+    return jsonify({"job_id": job_id})
+
+
+@app.route("/api/process_upload", methods=["POST"])
+def api_process_upload():
+    """Accept a locally uploaded video file and split it directly (no download)."""
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded."}), 400
+
+    file = request.files["file"]
+    if file.filename == "":
+        return jsonify({"error": "No file selected."}), 400
+
+    ext = Path(file.filename).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        return jsonify({"error": f"Unsupported file type: {ext}"}), 400
+
+    quality = request.form.get("quality", "best")  # unused for uploads, kept for consistency
+    clip_length = int(request.form.get("clip_length", 60))
+    naming_mode = request.form.get("naming_mode", "clip")
+
+    if clip_length < 5 or clip_length > 3600:
+        return jsonify({"error": "Clip length must be between 5 and 3600 seconds."}), 400
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir_temp = TEMP_DIR / job_id
+    job_dir_temp.mkdir(parents=True, exist_ok=True)
+
+    safe_name = sanitize_filename(Path(file.filename).stem) + ext
+    saved_path = job_dir_temp / safe_name
+    file.save(saved_path)
+
+    with JOBS_LOCK:
+        JOBS[job_id] = {
+            "status": "queued", "percent": 0, "message": "Queued...",
+            "clips": [], "error": None,
+        }
+
+    thread = threading.Thread(
+        target=process_job,
+        args=(job_id, None, quality, clip_length, naming_mode),
+        kwargs={"uploaded_file_path": str(saved_path)},
+        daemon=True,
     )
     thread.start()
     return jsonify({"job_id": job_id})

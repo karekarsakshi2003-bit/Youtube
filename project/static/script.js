@@ -26,6 +26,16 @@ const resultsSection = document.getElementById("resultsSection");
 const clipsGrid = document.getElementById("clipsGrid");
 const downloadZipBtn = document.getElementById("downloadZipBtn");
 
+// ---- New: tab / upload elements -------------------------------------------
+const linkTabBtn = document.getElementById("linkTabBtn");
+const uploadTabBtn = document.getElementById("uploadTabBtn");
+const linkInputSection = document.getElementById("linkInputSection");
+const uploadInputSection = document.getElementById("uploadInputSection");
+const videoFileInput = document.getElementById("videoFileInput");
+const uploadFileName = document.getElementById("uploadFileName");
+
+let inputMode = "link"; // "link" or "upload"
+
 let currentJobId = null;
 let pollTimer = null;
 let lastKnownDuration = 0;
@@ -58,6 +68,32 @@ function showError(msg) {
 function hideError() {
   errorBox.classList.add("d-none");
 }
+
+// ---- Tab switching ---------------------------------------------------------
+function setInputMode(mode) {
+  inputMode = mode;
+  hideError();
+
+  if (mode === "link") {
+    linkTabBtn.classList.add("active");
+    uploadTabBtn.classList.remove("active");
+    linkInputSection.classList.remove("d-none");
+    uploadInputSection.classList.add("d-none");
+  } else {
+    uploadTabBtn.classList.add("active");
+    linkTabBtn.classList.remove("active");
+    uploadInputSection.classList.remove("d-none");
+    linkInputSection.classList.add("d-none");
+  }
+}
+
+linkTabBtn.addEventListener("click", () => setInputMode("link"));
+uploadTabBtn.addEventListener("click", () => setInputMode("upload"));
+
+videoFileInput.addEventListener("change", () => {
+  const file = videoFileInput.files[0];
+  uploadFileName.textContent = file ? `Selected: ${file.name}` : "";
+});
 
 // ---- Preview -------------------------------------------------------------
 previewBtn.addEventListener("click", async () => {
@@ -101,14 +137,23 @@ processBtn.addEventListener("click", async () => {
   resultsSection.classList.add("d-none");
   clipsGrid.innerHTML = "";
 
-  const url = urlInput.value.trim();
-  if (!url) {
-    showError("Please paste a YouTube URL first.");
-    return;
-  }
   const clipLength = getClipLength();
   if (!clipLength || clipLength < 5) {
     showError("Please choose a valid clip length.");
+    return;
+  }
+
+  if (inputMode === "link") {
+    await startLinkJob(clipLength);
+  } else {
+    await startUploadJob(clipLength);
+  }
+});
+
+async function startLinkJob(clipLength) {
+  const url = urlInput.value.trim();
+  if (!url) {
+    showError("Please paste a YouTube URL first.");
     return;
   }
 
@@ -140,7 +185,44 @@ processBtn.addEventListener("click", async () => {
     showError("Network error while starting the job.");
     processBtn.disabled = false;
   }
-});
+}
+
+async function startUploadJob(clipLength) {
+  const file = videoFileInput.files[0];
+  if (!file) {
+    showError("Please choose a video file to upload.");
+    return;
+  }
+
+  processBtn.disabled = true;
+  progressCard.classList.remove("d-none");
+  setProgress(0, "Uploading video...", "queued");
+
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("clip_length", clipLength);
+  formData.append("quality", qualitySelect.value);
+  formData.append("naming_mode", namingModeSelect.value);
+
+  try {
+    const res = await fetch("/api/process_upload", {
+      method: "POST",
+      body: formData,
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showError(data.error || "Could not start processing.");
+      processBtn.disabled = false;
+      progressCard.classList.add("d-none");
+      return;
+    }
+    currentJobId = data.job_id;
+    pollStatus();
+  } catch (e) {
+    showError("Network error while uploading the file.");
+    processBtn.disabled = false;
+  }
+}
 
 function setProgress(percent, message, status) {
   progressBar.style.width = `${percent}%`;
